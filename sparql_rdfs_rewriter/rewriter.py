@@ -31,13 +31,7 @@ class RDFSRewriter:
     def rewrite_query_str(self, query: str) -> Query:
         """Rewrites the given SPARQL query based on implicit schema graph and returns the rewritten Query object."""
         q = self.parser.parse(query)
-
-        #
-        bgp = self.extract_bgp(q)
-        rewritten = self.rewrite_bgp(bgp, self.idx)
-        union_set = self.build_union_ast(rewritten)
-        q = self.inject_union(q, union_set)
-
+        q.algebra = self.rewrite_algebra(q.algebra)
         return q
 
     def rewrite_query(self, query: Query) -> str:
@@ -46,14 +40,35 @@ class RDFSRewriter:
             q = query
         else:
             raise ValueError("Input must be a Query object")
-
-        #
-        bgp = self.extract_bgp(q)
-        rewritten = self.rewrite_bgp(bgp, self.idx)
-        union_set = self.build_union_ast(rewritten)
-        q = self.inject_union(q, union_set)
-
+        q.algebra = self.rewrite_algebra(q.algebra)
         return q
+
+    def rewrite_algebra(self, tree, require_bgp=True):
+        """Rewrites every BGP of the algebra tree on its own and replaces it in place.
+
+        Unlike extract_bgp + inject_union (which merged all BGPs into one and put the
+        same union at every BGP), each BGP keeps its own triples, so OPTIONAL, UNION
+        and nested groups stay correct. BGPs inside EXISTS / NOT EXISTS are rewritten
+        too: rdflib stores their translated pattern as the Python attribute `graph`
+        of the Builtin_EXISTS / Builtin_NOTEXISTS node (translateExists), which
+        algebra.traverse does not visit, but which evaluation reads."""
+        found = []
+
+        def visit(node):
+            name = getattr(node, 'name', None)
+            if name == 'BGP':
+                found.append(node)
+                if not node.triples:
+                    return None
+                return self.build_union_ast(self.rewrite_bgp(node.triples, self.idx))
+            if name in ('Builtin_EXISTS', 'Builtin_NOTEXISTS') and 'graph' in vars(node):
+                node.graph = self.rewrite_algebra(node.graph, require_bgp=False)
+            return None
+
+        tree = algebra.traverse(tree, visitPost=visit)
+        if require_bgp and not found:
+            raise ValueError('No BGP found')
+        return tree
 
     def build_rdfs_index(self, schema_graph):
         idx = {
@@ -61,8 +76,8 @@ class RDFSRewriter:
             'subProperty': {},  # prop  -> transitive subproperties
             'domain': {},       # prop  -> domain class
             'range': {},        # prop  -> range class
-            'domainOf': {},     # class -> props with that exact domain
-            'rangeOf': {},      # class -> props with that exact range
+            'domainOf': {},     # class -> props with that exact domain, and their subproperties
+            'rangeOf': {},      # class -> props with that exact range, and their subproperties
         }
 
         # direct parent -> children edges
@@ -79,13 +94,18 @@ class RDFSRewriter:
         idx['subClass'] = self._transitive_closure(sub_class_direct)
         idx['subProperty'] = self._transitive_closure(sub_prop_direct)
 
+        # A subproperty inherits domain and range (rdfs7 with rdfs2/rdfs3): from
+        # p' subPropertyOf p and p domain C, every subject of p' is a C. So the
+        # subproperties of p are put next to p here, once per schema.
         for s, _, o in schema_graph.triples((None, RDFS.domain, None)):
             idx['domain'][s] = o
             idx['domainOf'].setdefault(o, set()).add(s)
+            idx['domainOf'][o].update(idx['subProperty'].get(s, ()))
 
         for s, _, o in schema_graph.triples((None, RDFS.range, None)):
             idx['range'][s] = o
             idx['rangeOf'].setdefault(o, set()).add(s)
+            idx['rangeOf'][o].update(idx['subProperty'].get(s, ()))
 
         return idx
 
